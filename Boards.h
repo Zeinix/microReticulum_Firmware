@@ -814,7 +814,11 @@
       #define HAS_EEPROM false
       #define HAS_DISPLAY true
       #define HAS_BLUETOOTH false
-      #define HAS_BLE true
+      #if defined(NO_BLE)
+        #define HAS_BLE false
+      #else
+        #define HAS_BLE true
+      #endif
       #define HAS_CONSOLE false
       #define HAS_PMU true
       #define HAS_NP false

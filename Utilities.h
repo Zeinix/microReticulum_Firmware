@@ -385,6 +385,14 @@ extern RNS::Reticulum reticulum;
       void led_tx_off() { npset(0, 0, 0); }
 			void led_id_on()  { npset(0x90, 0, 0x70); }
 			void led_id_off() { npset(0, 0, 0); }
+    #elif BOARD_MODEL == BOARD_RAK4631 && defined(NO_LEDS)
+		// LEDs kept dark to save power; the off calls still clear them
+		void led_rx_on()  { }
+		void led_rx_off() {	digitalWrite(pin_led_rx, LOW); }
+		void led_tx_on()  { }
+		void led_tx_off() { digitalWrite(pin_led_tx, LOW); }
+		void led_id_on()  { }
+		void led_id_off() { }
     #elif BOARD_MODEL == BOARD_RAK4631
 		void led_rx_on()  { digitalWrite(pin_led_rx, HIGH); }
 		void led_rx_off() {	digitalWrite(pin_led_rx, LOW); }

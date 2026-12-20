@@ -137,6 +137,9 @@ void update_modem_status();
 void buffer_serial();
 void serial_poll();
 void work_while_waiting();
+#if MCU_VARIANT == MCU_NRF52 && defined(POWER_SAVE)
+void power_save_idle();
+#endif
 
 #ifdef HAS_RNS
 /*
@@ -472,6 +475,13 @@ void dump_filesystem(const char* basepath, uint8_t level = 0, uint8_t max_level 
 #endif
 
 void setup() {
+
+  #if MCU_VARIANT == MCU_NRF52 && defined(POWER_SAVE)
+    // The RAK4630 module carries the inductor for the nRF52840's DC-DC
+    // regulator, which needs far less current than the default LDO. Must be
+    // set before the SoftDevice is enabled.
+    NRF_POWER->DCDCEN = 1;
+  #endif
 
   // Initialise serial communication
   memset(serialBuffer, 0, sizeof(serialBuffer));
@@ -2802,6 +2812,10 @@ void loop() {
   NRF_WDT->RR[0] = WDT_RR_RR_Reload;
 #endif
 
+  #if MCU_VARIANT == MCU_NRF52 && defined(POWER_SAVE)
+    power_save_idle();
+  #endif
+
   if (memory_low) {
     #if PLATFORM == PLATFORM_ESP32
       if (esp_get_free_heap_size() < 8192) {
@@ -2814,6 +2828,21 @@ void loop() {
     #endif
   }
 }
+
+#if MCU_VARIANT == MCU_NRF52 && defined(POWER_SAVE)
+// Lets the CPU sleep (FreeRTOS tickless idle) for one modem status interval
+// when nothing needs it, so the radio status sampling keeps its cadence.
+// Stays awake while stamps are mined, packets wait to be sent or host data is
+// waiting.
+void power_save_idle() {
+  #ifdef HAS_RNS
+    if (RNS::Transport::stamp_jobs_pending()) return;
+  #endif
+  if (queue_height > 0 || !fifo_isempty(&serialFIFO) || Serial.available()) return;
+  if (modem_packet_queue && uxQueueMessagesWaiting(modem_packet_queue) > 0) return;
+  delay(status_interval_ms);
+}
+#endif
 
 void sleep_now() {
   #if HAS_SLEEP == true

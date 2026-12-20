@@ -205,6 +205,10 @@ namespace GPS {
 #include <microReticulum/Log.h>
 #include <microReticulum/Reticulum.h>
 #include <microReticulum/Utilities/OS.h>
+#ifdef GPS_POWER_CYCLE
+#include <SPI.h>
+#include <Adafruit_FlashTransport.h>   // transport only: Adafruit_SPIFlash.h clashes with File
+#endif
 
 namespace GPS {
 
@@ -214,6 +218,15 @@ namespace GPS {
   const uint32_t SAVE_REFRESH_MS = 6UL * 60 * 60 * 1000;
   const uint32_t FIX_STALE_MS = 10000;
 
+#ifdef GPS_DUTY_CYCLE
+  // The receiver sleeps in backup mode between fixes. It keeps its clock and
+  // satellite data there, so waking takes seconds to a minute.
+  const uint32_t SLEEP_INTERVAL_MS = 6UL * 60 * 60 * 1000;
+  const uint32_t ACQUIRE_TIMEOUT_MS = 10UL * 60 * 1000;   // sleep anyway without a good fix
+  const uint32_t PAGE_HOLD_MS = 3UL * 60 * 1000;          // stay awake after a page view
+  const uint32_t SLEEP_CHECK_MS = 5000;                   // data after this means the sleep command failed,
+  const uint32_t SLEEP_FAIL_WINDOW_MS = 60000;            // until this; later data means it woke up
+#endif
 
   struct Stored {
     uint32_t magic;
@@ -272,6 +285,107 @@ namespace GPS {
   inline Position saved;
   inline bool has_saved = false;
 
+#ifdef GPS_DUTY_CYCLE
+  inline bool duty = true;                    // cleared if the receiver will not sleep
+  inline bool asleep = false;
+  inline uint32_t awake_ms = 0, asleep_ms = 0;
+  inline bool hold = false;                   // a page view keeps it awake until hold_until_ms
+  inline uint32_t hold_until_ms = 0;
+  inline uint8_t sleep_failures = 0;
+  inline uint32_t sleep_data = 0;             // sentences seen since the sleep command
+
+  inline bool held() {
+    if (hold && (int32_t)(millis() - hold_until_ms) >= 0) hold = false;
+    return hold;
+  }
+
+#ifdef GPS_POWER_CYCLE
+  // The GPS is switched off with WB_IO2 (3V3_S). The RAK15001 storage chip
+  // should not be on that rail; its JEDEC ID is read straight from the chip
+  // after every switch-off to make sure it still answers.
+  inline uint32_t storage_id_at_boot = 0;
+
+  inline uint32_t storage_id() {
+    static Adafruit_FlashTransport_SPI transport(SS, SPI);
+    static bool begun = false;
+    if (!begun) { transport.begin(); begun = true; }
+    uint8_t id[3] = { 0, 0, 0 };
+    transport.readCommand(0x9F, id, 3);
+    return (uint32_t)id[0] << 16 | (uint32_t)id[1] << 8 | id[2];
+  }
+
+  inline bool storage_id_valid(uint32_t id) { return id != 0 && id != 0xFFFFFF; }
+
+  inline void power_on() {
+    digitalWrite(WB_IO2, HIGH);
+    Serial1.begin(9600);
+  }
+
+  inline void power_off() {
+    Serial1.end();
+    pinMode(PIN_SERIAL1_TX, INPUT);           // don't feed the unpowered receiver
+    digitalWrite(WB_IO2, LOW);
+  }
+#endif
+
+  // UBX-RXM-PMREQ: backup mode for duration_ms, then the receiver wakes itself
+  inline void send_backup(uint32_t duration_ms) {
+    uint8_t data[8] = { (uint8_t)duration_ms, (uint8_t)(duration_ms >> 8), (uint8_t)(duration_ms >> 16), (uint8_t)(duration_ms >> 24),
+      0x02, 0x00, 0x00, 0x00 };
+    send_ubx(0x02, 0x41, data, sizeof(data));
+  }
+
+  inline void sleep(const char* reason) {
+#ifdef GPS_POWER_CYCLE
+    power_off();
+    asleep = true;
+    asleep_ms = millis();
+    delay(200);                               // let the rail discharge
+    uint32_t id = storage_id();
+    if (storage_id_valid(storage_id_at_boot) && id != storage_id_at_boot) {
+      power_on();
+      delay(50);
+      uint32_t back = storage_id();
+      duty = asleep = false;
+      WARNINGF("Storage chip stopped answering with GPS power off (ID 0x%06lX, was 0x%06lX); GPS power restored (ID 0x%06lX), leaving GPS on",
+        (unsigned long)id, (unsigned long)storage_id_at_boot, (unsigned long)back);
+      return;
+    }
+    INFOF("GPS powered off for %lu min (%s); storage chip still answers (ID 0x%06lX)", (unsigned long)(SLEEP_INTERVAL_MS / 60000), reason, (unsigned long)id);
+#else
+    // Longer than our own timer, so the firmware always wakes it first
+    send_backup(SLEEP_INTERVAL_MS + 2UL * 60 * 1000);
+    asleep = true;
+    asleep_ms = millis();
+    sleep_data = 0;
+    INFOF("GPS sleeping for %lu min (%s)", (unsigned long)(SLEEP_INTERVAL_MS / 60000), reason);
+#endif
+  }
+
+  inline void wake(const char* reason) {
+#ifdef GPS_POWER_CYCLE
+    power_on();
+    asleep = false;
+    awake_ms = millis();
+    INFOF("GPS powered on (%s)", reason);
+    return;
+#endif
+    // Activity on its serial input wakes the receiver early, where supported;
+    // otherwise it wakes by itself when its backup period ends.
+    uint8_t ff[8];
+    memset(ff, 0xFF, sizeof(ff));
+    Serial1.write(ff, sizeof(ff));
+    asleep = false;
+    awake_ms = millis();
+    INFOF("GPS waking (%s)", reason);
+  }
+
+
+  inline uint32_t sleep_remaining_ms() {
+    uint32_t elapsed = millis() - asleep_ms;
+    return elapsed >= SLEEP_INTERVAL_MS ? 0 : SLEEP_INTERVAL_MS - elapsed;
+  }
+#endif
 
   inline std::string path(const char* name) { return std::string(RNS::Reticulum::storagepath()) + "/" + name; }
 
@@ -307,6 +421,14 @@ namespace GPS {
     saved = last;
     has_home = load("gps_home", home);
     INFOF("GPS started, last position %s, home %s", has_last ? "loaded" : "unknown", has_home ? "loaded" : "unset");
+#ifdef GPS_DUTY_CYCLE
+    awake_ms = millis();
+#endif
+#ifdef GPS_POWER_CYCLE
+    storage_id_at_boot = storage_id();
+    if (storage_id_valid(storage_id_at_boot)) INFOF("Storage chip ID 0x%06lX, checked again whenever the GPS is switched off", (unsigned long)storage_id_at_boot);
+    else INFO("No external storage chip answers; GPS power can be switched freely");
+#endif
   }
 
   inline bool set_home() {
@@ -335,7 +457,42 @@ namespace GPS {
       }
     }
 
+#ifdef GPS_DUTY_CYCLE
+    uint32_t now = millis();
+#ifdef GPS_POWER_CYCLE
+    if (asleep) {
+      if (sleep_remaining_ms() == 0) wake("interval");
+      return;
+    }
+#endif
+    if (asleep) {
+      uint32_t heard = parser.sentences - before;
+      if (heard && now - asleep_ms >= SLEEP_FAIL_WINDOW_MS) {
+        wake("receiver woke by itself");
+      } else {
+        if (now - asleep_ms > SLEEP_CHECK_MS) sleep_data += heard;
+        if (sleep_data > 5) {
+          // Still talking shortly after the command: the receiver ignored it
+          if (++sleep_failures >= 3) {
+            duty = asleep = false;
+            WARNING("GPS does not enter backup mode, leaving it on");
+          } else {
+            WARNING("GPS did not enter backup mode, retrying");
+            sleep("retry");
+          }
+          return;
+        }
+        if (sleep_remaining_ms() == 0) { sleep_failures = 0; wake("interval"); }
+        return;
+      }
+    }
+    if (!updated) {
+      if (duty && now - awake_ms > ACQUIRE_TIMEOUT_MS && !held()) sleep("no good fix");
+      return;
+    }
+#else
     if (!updated) return;
+#endif
 
     if (!live) INFOF("GPS has a fix, %u satellites", parser.position.sats);
     // Keep a good stored position over a poor first fix
@@ -347,10 +504,21 @@ namespace GPS {
 
     if (!has_home && last.date) set_home();   // first good fix becomes home
     uint32_t since = last_ms - saved_ms;
+#ifdef GPS_DUTY_CYCLE
+    bool done = duty && !held();
+    bool keep = !has_saved || since > SAVE_REFRESH_MS || (since > SAVE_MIN_MS && distance_m(last, saved) > SAVE_DISTANCE_M);
+    // One fix per wake: keep it if it moved or the stored one is old
+    if (done) keep = !has_saved || since > SAVE_REFRESH_MS || (since > SAVE_MIN_MS && distance_m(last, saved) > SAVE_DISTANCE_M) || since > SLEEP_INTERVAL_MS / 2;
+    if (keep) {
+#else
     if (!has_saved || since > SAVE_REFRESH_MS || (since > SAVE_MIN_MS && distance_m(last, saved) > SAVE_DISTANCE_M)) {
+#endif
       saved_ms = last_ms;
       if (store("gps_last", last)) { saved = last; has_saved = true; }
     }
+#ifdef GPS_DUTY_CYCLE
+    if (done) sleep("fix");
+#endif
   }
 
   inline void add_position(RNS::Bytes& content, const char* label, const Position& p) {
@@ -373,6 +541,16 @@ namespace GPS {
     RNS::Bytes content = "> Location\n\n";
     if (home_requested) content << (set_home() ? "Home set to the current position.\n\n" : "Home not changed: no good GPS fix right now.\n\n");
 
+#ifdef GPS_DUTY_CYCLE
+    hold = true;
+    hold_until_ms = millis() + PAGE_HOLD_MS;
+    if (asleep) {
+      uint32_t next_min = (sleep_remaining_ms() + 59999) / 60000;
+      wake("page");
+      snprintf(line, sizeof(line), "Status: was asleep (next check in %lu min), waking now. Reload in a minute for a live fix.\n", (unsigned long)next_min);
+      content << line;
+    } else
+#endif
     if (!parser.sentences) content << "Status: no data from GPS receiver\n";
     else if (live && millis() - last_ms <= FIX_STALE_MS) content << "Status: fix\n";
     else content << "Status: no fix\n";
