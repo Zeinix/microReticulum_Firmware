@@ -1,0 +1,258 @@
+diff --git a/src/microReticulum/Cryptography/Stamps.cpp b/src/microReticulum/Cryptography/Stamps.cpp
+index baf121a..3ad5763 100644
+--- a/src/microReticulum/Cryptography/Stamps.cpp
++++ b/src/microReticulum/Cryptography/Stamps.cpp
+@@ -20,6 +20,7 @@
+ #include "X25519.h"
+ 
+ #include <Curve25519.h>
++#include <SHA256.h>
+ 
+ #include <math.h>
+ #include <string.h>
+@@ -299,14 +300,28 @@ namespace {
+ 	// A target exceeding 256 bits accepts every digest
+ 	bool always_valid = (target.data()[0] != 0);
+ 	rounds = 0;
+-	stamp = random(size);
++	// Hash the constant workblock once and resume from that state for each
++	// trial. Candidates count up from a random start, which keeps trials
++	// distinct without drawing from the RNG or allocating every round.
++	SHA256 prefix;
++	prefix.reset();
++	prefix.update(workblock.data(), workblock.size());
++	// Draw the start directly into the buffer: writable() does not keep the
++	// contents of shared data, so calling it on random() output would zero it.
++	stamp = Bytes();
++	uint8_t* candidate = stamp.writable(size);
++	RNG.rand(candidate, size);
++	uint8_t digest[32];
+ 	uint32_t since_check = 0;
+ 	while (true) {
+-		if (always_valid || !be_less(target.data() + 1, sha256(workblock + stamp).data(), 32)) {
++		SHA256 trial(prefix);
++		trial.update(candidate, size);
++		trial.finalize(digest, sizeof(digest));
++		if (always_valid || !be_less(target.data() + 1, digest, 32)) {
+ 			value = stamp_value(workblock, stamp);
+ 			return true;
+ 		}
+-		stamp = random(size);
++		for (size_t n = size; n-- > 0 && ++candidate[n] == 0;) {}
+ 		++rounds;
+ 		if (++since_check >= STOP_CHECK_INTERVAL) {
+ 			since_check = 0;
+diff --git a/src/microReticulum/Identity.cpp b/src/microReticulum/Identity.cpp
+index 898b5b5..ae93631 100644
+--- a/src/microReticulum/Identity.cpp
++++ b/src/microReticulum/Identity.cpp
+@@ -303,7 +303,11 @@ Can be used to load previously created and saved identities into Reticulum.
+ /*static*/ bool Identity::store_destination_stamp(const Bytes& destination_hash, const Bytes& stamp, double stamp_value) {
+ 	TRACE("Identity::store_destination_stamp...");
+ 	StampEntry entry(stamp, stamp_value, OS::time());
+-	if (!_destination_stamps.put(destination_hash, entry)) {
++	// Stamps do not age, so store them with a fixed early record time. The
++	// store drops records dated in the future when it is opened, and a device
++	// without a real-time clock resumes from its last saved time after a
++	// reset. A stamp stored after that time would be discarded and mined again.
++	if (!_stamp_store.put(microStore::Codec<Bytes>::encode(destination_hash), microStore::Codec<Persistence::StampEntry>::encode(entry), 0, 1)) {
+ 		ERRORF("store_destination_stamp: failed to persist stamp for %s", destination_hash.toHex().c_str());
+ 		return false;
+ 	}
+diff --git a/src/microReticulum/Transport.cpp b/src/microReticulum/Transport.cpp
+index 9092fbe..b693194 100644
+--- a/src/microReticulum/Transport.cpp
++++ b/src/microReticulum/Transport.cpp
+@@ -332,6 +332,23 @@ DestinationEntry empty_destination_entry;
+ 		_control_hashes.insert(tunnel_synthesize_destination.hash());
+ 		DEBUGF("Created transport-specific tunnel synthesize destination %s", tunnel_synthesize_destination.hash().toHex().c_str());
+ 
++#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
++	// Initialize the destination stamp store regardless of transport
++	// mode: leaf nodes announce too, and re-mining announce stamps
++	// after every boot is far more costly than persisting them.
++	// Must happen before any SINGLE destination is constructed below,
++	// since persisted stamps are loaded in the Destination constructor.
++	if (Utilities::OS::get_filesystem()) {
++		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
++#if defined(ARDUINO)
++		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
++#endif
++		TRACE("Initializing destination stamp store...");
++		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
++			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
++	}
++#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
++
+ 		// Create remote management destinations
+ 		if (Reticulum::remote_management_enabled() && !_owner.is_connected_to_shared_instance()) {
+ 			_remote_management_destination = {_identity, Type::Destination::IN, Type::Destination::SINGLE, APP_NAME, "remote.management"};
+@@ -389,21 +406,6 @@ DestinationEntry empty_destination_entry;
+ 
+ 	_jobs_running = false;
+ 
+-#if defined(RNS_USE_FS) && RNS_PERSIST_KNOWN_DESTINATIONS
+-	// Initialize the destination stamp store regardless of transport
+-	// mode: leaf nodes announce too, and re-mining announce stamps
+-	// after every boot is far more costly than persisting them
+-	if (Utilities::OS::get_filesystem()) {
+-		// CBA Must pass time offset into microStore for accurate timestamps on devices without a real-time clock
+-#if defined(ARDUINO)
+-		microStore::set_time_offset(Utilities::OS::getTimeOffset() / 1000);
+-#endif
+-		TRACE("Initializing destination stamp store...");
+-		Identity::_stamp_store.init(Utilities::OS::get_filesystem(), "./stamps/", false,
+-			RNS_DESTINATION_STAMPS_SEGMENT_SIZE, RNS_DESTINATION_STAMPS_SEGMENT_COUNT);
+-	}
+-#endif // RNS_USE_FS && RNS_PERSIST_KNOWN_DESTINATIONS
+-
+ 	// Start job loops
+ 	// CBA Threading
+ 	//p thread = threading.Thread(target=Transport.jobloop, daemon=True)
+@@ -529,15 +531,46 @@ DestinationEntry empty_destination_entry;
+ 	}
+ }
+ 
++namespace {
++	// Holds the jobs lock for a scope. Every exit has to release it: a lock
++	// left set by an early return pauses jobs and stamp mining until the
++	// next packet that is processed to the end.
++	struct JobsLock {
++		explicit JobsLock(bool& locked) : _locked(locked) { _locked = true; }
++		~JobsLock() { _locked = false; }
++		bool& _locked;
++	};
++
++	const uint64_t STAMP_REPORT_INTERVAL = 60000;
++}
++
+ /*static*/ void Transport::stamp_tick(uint64_t budget_ms) {
+ 	// Background proof-of-work stamp generation and its announce/link-key
+ 	// emission, pumped on every Reticulum::loop tick (Python mines stamps
+ 	// on worker threads; the loop-pumped port budgets the work per tick
+ 	// instead — jobs() runs far too rarely for a stamp to ever finish).
+-	if (_jobs_locked) {
++	static uint64_t report_start = 0;
++	static uint32_t ticks = 0, locked_ticks = 0, tries = 0, mining_ms = 0;
++	if (_stamp_jobs.empty()) {
++		report_start = 0;
+ 		return;
+ 	}
+-	if (_stamp_jobs.empty()) {
++	uint64_t tick_start = OS::ltime();
++	if (report_start == 0) {
++		report_start = tick_start;
++		ticks = locked_ticks = tries = mining_ms = 0;
++	}
++	else if (tick_start - report_start >= STAMP_REPORT_INTERVAL) {
++		INFOF("Stamp mining: %lu tries, %lu of %lu ms mining, %lu ticks, %lu locked, %lu jobs, first %s",
++			(unsigned long)tries, (unsigned long)mining_ms, (unsigned long)(tick_start - report_start),
++			(unsigned long)ticks, (unsigned long)locked_ticks, (unsigned long)_stamp_jobs.size(),
++			_stamp_jobs.front()._destination_hash.toHex().c_str());
++		report_start = tick_start;
++		ticks = locked_ticks = tries = mining_ms = 0;
++	}
++	++ticks;
++	if (_jobs_locked) {
++		++locked_ticks;
+ 		return;
+ 	}
+ 	std::vector<StampJob> stamps_ready;
+@@ -573,6 +606,7 @@ DestinationEntry empty_destination_entry;
+ 						else {
+ 							found = Cryptography::Stamps::mine_stamp(Cryptography::Stamps::stamp_workblock(job._material), job._cost, job._size, should_stop, job._stamp, job._value, job._rounds);
+ 						}
++						tries += job._rounds;
+ 						if (found) {
+ 							stamps_ready.push_back(job);
+ 							iter = _stamp_jobs.erase(iter);
+@@ -597,6 +631,8 @@ DestinationEntry empty_destination_entry;
+ 		ERRORF("jobs: failed to process stamp jobs: %s", e.what());
+ 	}
+ 
++	mining_ms += (uint32_t)(OS::ltime() - tick_start);
++
+ 	// Emit announces for completed destination stamps
+ 	for (const StampJob& job : stamps_ready) {
+ 		if (job._type != StampJobType::ANNOUNCE) continue;
+@@ -1454,7 +1490,7 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
+ 		//TRACE("Transport::outbound: sleeping...");
+ 		OS::sleep(0.0005);
+ 	}
+-	_jobs_locked = true;
++	JobsLock jobs_lock(_jobs_locked);
+ 
+ 	bool sent = false;
+ 	double outbound_time = OS::time();
+@@ -1802,7 +1838,6 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
+ 		cache_packet(packet);
+ 	}
+ 
+-	_jobs_locked = false;
+ 	return sent;
+ }
+ 
+@@ -2014,7 +2049,7 @@ TRACEF("path_request_conditions=%u", path_request_conditions);
+ 		return;
+ 	}
+ 
+-	_jobs_locked = true;
++	JobsLock jobs_lock(_jobs_locked);
+ 
+ 	Packet packet(Destination(Type::NONE), raw);
+ 	if (!packet.unpack()) {
+@@ -3268,8 +3303,6 @@ TRACEF("path_announce_emitted=%lu", path_announce_emitted);
+ 			}
+ 		}
+ 	}
+-
+-	_jobs_locked = false;
+ }
+ 
+ /*static*/ void Transport::synthesize_tunnel(const Interface& interface) {
+@@ -4001,7 +4034,10 @@ will announce it.
+ 			job._cost = stamp_pr_value();
+ 			job._size = Type::Identity::STAMPLENGTH;
+ 			job._timeout = OS::time() + Type::Transport::PR_STAMP_TIMEOUT;
+-			_stamp_jobs.push_back(job);
++			// Path requests time out, announces do not: mine them first, as
++			// the reference does (STAMP_PR_PRIORITY before STAMP_DST_PRIORITY)
++			_stamp_jobs.insert(std::find_if(_stamp_jobs.begin(), _stamp_jobs.end(),
++				[](const StampJob& queued) { return queued._type == StampJobType::ANNOUNCE; }), job);
+ 
+ 			PendingPR pending;
+ 			pending._on_interface = on_interface;
+@@ -4551,11 +4587,12 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
+ 				// (dst_hash|tid|tag|ext), where the extension payload is
+ 				// the marker, flags and a detached stamp
+ 				bool stamp_ok = false;
++				Bytes stamp;
+ 				if (Type::Transport::STAMPS_ENABLED) {
+ 					if (data.size() == Type::Identity::TRUNCATED_HASHLENGTH/8*3 + 2 + Type::Identity::STAMPLENGTH) {
+ 						Bytes ext_payload = data.right(2 + Type::Identity::STAMPLENGTH);
+ 						if (ext_payload.data()[0] == Type::Identity::EXTPAYLOADMARKER) {
+-							Bytes stamp = ext_payload.mid(2);
++							stamp = ext_payload.mid(2);
+ 							stamp_ok = Cryptography::Stamps::stamp_valid(stamp, stamp_pr_cost(), destination_hash + tag_bytes);
+ 							if (!stamp_ok) {
+ 								DEBUGF("Invalid or insufficient path request stamp for %s", destination_hash.toHex().c_str());
+@@ -4581,6 +4618,11 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
+ 					// CBA ACCUMULATES
+ 					_discovery_pr_tags.insert(unique_tag);
+ 
++					// Relay the validated stamp with any forwarded request,
++					// as the reference does, rather than mining a new one for
++					// the same material (destination hash + tag).
++					if (stamp_ok) _pr_stamp_cache[unique_tag] = stamp;
++
+ 					path_request(
+ 						destination_hash,
+ 						from_local_client(packet),
+@@ -4588,6 +4630,7 @@ static void remote_path_pack_rate_entry(MsgPack::Packer& p,
+ 						requesting_transport_instance,
+ 						tag_bytes
+ 					);
++					if (stamp_ok) _pr_stamp_cache.erase(unique_tag);
+ 				}
+ 				else {
+ 					DEBUGF("Ignoring duplicate path request for %s with tag %s", destination_hash.toHex().c_str(), unique_tag.toHex().c_str());

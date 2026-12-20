@@ -931,7 +931,7 @@ void setup() {
       // SS below is expected to be configured as the "external" SPI bus chip select.
       filesystem = microStore::Adapters::FlashFSFileSystem(&device, SS);
       if (filesystem.init()) {
-        TRACE("Initialized RAK15001 flash");
+        INFO("Initialized RAK15001 flash");
         init_success = true;
         // Raise path store limits to account for larger external flash size
         RNS::Transport::path_table_maxsize(500);
@@ -957,7 +957,7 @@ void setup() {
     }
     // If no other initialize attempts succeeded then fallback to internal flash
     if (!init_success) {
-      TRACE("Using internal flash...");
+      INFO("Using internal flash...");
       filesystem = microStore::Adapters::InternalFSFileSystem();
       if (!filesystem.init()) WARNING("Failed to initialize filesystem!");
       else TRACE("Initialized internal flash");
