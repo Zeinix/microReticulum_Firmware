@@ -75,6 +75,9 @@ extern bool kiss_framed_logs;
 extern bool nomadnet_enabled;
 extern RNS::Destination nomadnet_destination;
 extern char nomadnet_name[64];
+#ifdef HAS_GPS
+extern std::set<RNS::Bytes> location_allowed;
+#endif
 extern float battery_voltage;
 extern float battery_percent;
 extern uint8_t battery_state;
@@ -131,6 +134,20 @@ static void register_provisioning_namespaces() {
       .field_string("NomadNet Name", PROV_GENERAL_NOMADNET_NAME, FF_REBOOT_REQUIRED, nomadnet_name, sizeof(nomadnet_name)-1,
         [](const Value& v) { strncpy(nomadnet_name, v.as_string().c_str(), sizeof(nomadnet_name)); return true; },
         []() { return nomadnet_name; });
+#endif
+
+#if defined(HAS_GPS) && defined(URTN_STATS_PAGES)
+    // Identities that may open the location page. Separate from Remote
+    // Management Allowed, which also grants control of the device.
+    general
+      .field_bytes_list("Location Allowed", PROV_GENERAL_LOCATION_ALLOWED, FF_REBOOT_REQUIRED,
+        std::vector<RNS::Bytes>(), 16, 8,
+        [](const Value& v) {
+          const auto& list = v.as_bytes_list();
+          location_allowed = std::set<RNS::Bytes>(list.begin(), list.end());
+          return true;
+        },
+        []() { return std::vector<RNS::Bytes>(location_allowed.begin(), location_allowed.end()); });
 #endif
 
 #ifdef HAS_GPIO

@@ -33,6 +33,9 @@
 #ifdef HAS_BME
 #include "BME680.h"
 #endif
+#ifdef HAS_GPS
+#include "GPS.h"
+#endif
 
 #include <Arduino.h>
 #include <SPI.h>
@@ -95,6 +98,9 @@ bool kiss_framed_logs = true;
 bool nomadnet_enabled = true;
 RNS::Destination nomadnet_destination = {RNS::Type::NONE};
 char nomadnet_name[64];
+#ifdef HAS_GPS
+std::set<RNS::Bytes> location_allowed;
+#endif
 
 #if HAS_CONSOLE
   #include "Console.h"
@@ -1141,6 +1147,9 @@ printf("[init] op_mode: %U\n", op_mode);
           nomadnet_destination.register_request_handler("/page/telemetry.mu", serve_page, RNS::Type::Destination::ALLOW_ALL);
         }
 #endif
+#ifdef HAS_GPS
+        nomadnet_destination.register_request_handler("/page/location.mu", serve_page, RNS::Type::Destination::ALLOW_LIST, location_allowed);
+#endif
 
         // Announce once at startup so a client that's already listening can
         // discover us immediately. The node name is sent as the announce
@@ -1152,6 +1161,10 @@ printf("[init] op_mode: %U\n", op_mode);
         }
       }
 #endif // URTN_STATS_PAGES
+
+#ifdef HAS_GPS
+      GPS::init();
+#endif
 
       HEAD("RNS is READY!", RNS::LOG_TRACE);
       if (op_mode == MODE_TNC) {
@@ -2675,6 +2688,9 @@ void loop() {
     catch (std::exception& e) {
       ERRORF("RNS loop failed: %s", e.what());
     }
+#ifdef HAS_GPS
+    GPS::loop();
+#endif
   }
 #endif
 

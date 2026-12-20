@@ -25,6 +25,9 @@
 #include <microReticulum/Bytes.h>
 #ifdef HAS_BME
 #include "BME680.h"
+#ifdef HAS_GPS
+#include "GPS.h"
+#endif
 #endif
 // CBA NOTE Thge following <MsgPack.h> include *MUST* precede the "Utilities.h" include
 #include <MsgPack.h>
@@ -132,6 +135,9 @@ RNS::Bytes serve_page(
       if (BME680::bme_installed) {
         content << "`!`[• Telemetry`:/page/telemetry.mu]`\n";
       }
+#endif
+#ifdef HAS_GPS
+      content << "`!`[• Location`:/page/location.mu]`\n";
 #endif
       if (remote_identity) content << "\n🛡️ Verified identity: " << remote_identity.hash().toHex() << "\n";
       else content << "\n⚠️ Unknown identity. Identity must be provided for access to this site.\n";
@@ -309,6 +315,11 @@ RNS::Bytes serve_page(
         content << "⏲️ Pressure: " << std::to_string((float)(BME680::bme.pressure / 100.0)) << " hPa\n";
         content << "💨 Gas Resistance: " << std::to_string((float)(BME680::bme.gas_resistance / 1000.0)) << " KOhms\n";
       }
+    }
+#endif
+#ifdef HAS_GPS
+    else if (path == "/page/location.mu") {
+      content = GPS::page(category == "sethome");
     }
 #endif
     else {
