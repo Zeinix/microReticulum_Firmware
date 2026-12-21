@@ -58,6 +58,10 @@
 #define PROV_GENERAL_GPIO0           6
 #define PROV_GENERAL_GPIO1           7
 #define PROV_GENERAL_LOCATION_ALLOWED 8
+#define PROV_GENERAL_BT_ENABLED      9
+#define PROV_GENERAL_BT_PIN          10
+#define PROV_GENERAL_BT_PAIR         11
+#define PROV_GENERAL_BT_FORGET       12
 
 #define PROV_METRICS_TRANS_ID   1
 #define PROV_METRICS_PROBE_DST  2

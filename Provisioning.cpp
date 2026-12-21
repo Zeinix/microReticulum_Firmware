@@ -83,6 +83,18 @@ extern float battery_percent;
 extern uint8_t battery_state;
 extern void hard_reset(void);
 extern void eeprom_conf_save();
+#ifdef BT_PROVISIONING
+// Defined in Bluetooth.h (nRF52), compiled in the RNode_Firmware.ino TU
+extern bool bt_is_on();
+extern bool bt_set_enabled(bool on);
+extern bool bt_set_fixed_pin(const char* pin);
+extern bool bt_start_pairing();
+extern void bt_debond_all();
+extern bool bt_ready;
+#ifndef BT_PAIRING_TIMEOUT
+  #define BT_PAIRING_TIMEOUT 35000
+#endif
+#endif
 
 // ---------------------------------------------------------------------------
 // External hooks into the rest of the firmware.
@@ -148,6 +160,46 @@ static void register_provisioning_namespaces() {
           return true;
         },
         []() { return std::vector<RNS::Bytes>(location_allowed.begin(), location_allowed.end()); });
+#endif
+
+#ifdef BT_PROVISIONING
+    // Bluetooth, for local management with the RNode Console. The enabled
+    // state is saved in EEPROM like the USB command saves it, so it is only
+    // applied on a commit, not replayed from these settings at boot.
+    general
+      .field_bool("Bluetooth Enabled", PROV_GENERAL_BT_ENABLED, FF_LIVE_APPLY, false,
+        [](const Value& v) {
+          if (!provisioning_started) return true;
+          bool on = v.as_bool();
+          if (!bt_set_enabled(on)) return false;
+          NOTICEF("Bluetooth %s from settings", on ? "enabled" : "disabled");
+          return true;
+        },
+        []() { return bt_is_on(); })
+      // Fixed pairing PIN: 6 digits, not starting with 0. Empty = random PIN
+      // for each pairing, shown only over USB. Never sent back to the console.
+      .field_string("Bluetooth PIN", PROV_GENERAL_BT_PIN, FF_LIVE_APPLY | FF_SECRET, "", 6,
+        [](const Value& v) {
+          if (!bt_set_fixed_pin(v.as_string().c_str())) {
+            WARNING("Bluetooth PIN rejected: use 6 digits, not starting with 0, or leave empty");
+            return false;
+          }
+          if (provisioning_started) NOTICE(v.as_string().empty() ? "Bluetooth pairing PIN is random" : "Bluetooth pairing PIN set");
+          return true;
+        })
+      .command_void("Bluetooth Start Pairing", PROV_GENERAL_BT_PAIR,
+        []() {
+          if (!bt_start_pairing()) return false;
+          NOTICEF("Bluetooth pairing open for %d seconds", (int)(BT_PAIRING_TIMEOUT / 1000));
+          return true;
+        })
+      .command_void("Bluetooth Forget Paired Devices", PROV_GENERAL_BT_FORGET,
+        []() {
+          if (!bt_ready) return false;
+          bt_debond_all();
+          NOTICE("Bluetooth paired devices forgotten");
+          return true;
+        });
 #endif
 
 #ifdef HAS_GPIO

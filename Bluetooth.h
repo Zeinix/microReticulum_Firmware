@@ -41,7 +41,9 @@
   bool SerialBT_init = false;
 #endif
 
-#define BT_PAIRING_TIMEOUT 35000
+#ifndef BT_PAIRING_TIMEOUT
+  #define BT_PAIRING_TIMEOUT 35000
+#endif
 #define BLE_FLUSH_TIMEOUT 20
 uint32_t bt_pairing_started = 0;
 
@@ -391,14 +393,29 @@ char bt_devname[11];
 
 #elif MCU_VARIANT == MCU_NRF52
     uint32_t pairing_pin = 0;
+    // Fixed pairing PIN set from the RNode General Config settings.
+    // Empty means a random PIN for each pairing.
+    char bt_fixed_pin[7] = "";
 
   uint8_t eeprom_read(uint32_t mapped_addr);
+  void bt_conf_save(bool is_enabled);
+
+  void bt_disconnect_all() {
+    for (uint16_t h = 0; h < BLE_MAX_CONNECTION; h++) {
+      BLEConnection* conn = Bluefruit.Connection(h);
+      if (conn && conn->connected()) { conn->disconnect(); }
+    }
+  }
 
   void bt_stop() {
     // Serial.println("BT Stop");
     if (bt_state != BT_STATE_OFF) {
       bt_allow_pairing = false;
       bt_state = BT_STATE_OFF;
+      // Stop advertising and drop any connection, so the radio is really off
+      Bluefruit.Advertising.restartOnDisconnect(false);
+      Bluefruit.Advertising.stop();
+      bt_disconnect_all();
     }
   }
 
@@ -473,14 +490,16 @@ char bt_devname[11];
 
   void bt_disconnect_callback(uint16_t conn_handle, uint8_t reason) {
     // Serial.println("Disconnect callback");
-    if (reason != BLE_GAP_SEC_STATUS_SUCCESS) {
+    // Stays off if the disconnect came from bt_stop()
+    if (bt_state != BT_STATE_OFF && reason != BLE_GAP_SEC_STATUS_SUCCESS) {
         bt_state = BT_STATE_ON;
     }
   }
 
   void bt_update_passkey() {
     // Serial.println("Update passkey");
-    pairing_pin = random(899999)+100000;
+    if (bt_fixed_pin[0] != 0) { pairing_pin = strtoul(bt_fixed_pin, NULL, 10); }
+    else                      { pairing_pin = random(899999)+100000; }
     bt_ssp_pin = pairing_pin;
   }
 
@@ -506,7 +525,7 @@ char bt_devname[11];
       Bluefruit.autoConnLed(false);
       if (Bluefruit.begin()) {
         uint32_t pin = bt_get_passkey();
-        char pin_char[6];
+        char pin_char[7];
         sprintf(pin_char,"%lu", pin);
 
         Bluefruit.setTxPower(8);    // Check bluefruit.h for supported values
@@ -551,12 +570,12 @@ char bt_devname[11];
       Bluefruit.setName(bt_devname);
       bledis.setManufacturer(BLE_MANUFACTURER);
       bledis.setModel(BLE_MODEL);
-      // start device information service
-      bledis.begin();
-      blebas.begin();
-
-      // Guard to ensure SerialBT service is not duplicated through BT being power cycled
+      // Guard to ensure services are not duplicated through BT being power cycled
       if (!SerialBT_init) {
+          // start device information service
+          bledis.begin();
+          blebas.begin();
+
           SerialBT.bufferTXD(true); // enable buffering
 
           SerialBT.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM); // enable encryption for BLE serial
@@ -564,6 +583,9 @@ char bt_devname[11];
           SerialBT_init = true;
       }
 
+      // Start from empty advertising data, in case BT was switched off and on
+      Bluefruit.Advertising.clearData();
+      Bluefruit.ScanResponse.clearData();
       Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
       Bluefruit.Advertising.addTxPower();
 
@@ -608,7 +630,7 @@ char bt_devname[11];
     if (bt_state == BT_STATE_OFF) bt_start();
 
     uint32_t pin = bt_get_passkey();
-    char pin_char[6];
+    char pin_char[7];
     sprintf(pin_char,"%lu", pin);
     Bluefruit.Security.setPIN(pin_char);
 
@@ -618,11 +640,54 @@ char bt_devname[11];
     kiss_indicate_btpin();
   }
 
-  void bt_debond_all() { }
+  void bt_debond_all() {
+    // Forget every paired device and drop current connections
+    bt_disconnect_all();
+    Bluefruit.Periph.clearBonds();
+  }
 
   void update_bt() {
     if (bt_allow_pairing && millis()-bt_pairing_started >= BT_PAIRING_TIMEOUT) {
       bt_disable_pairing();
     }
+  }
+
+  // ----- Used by the Bluetooth settings in Provisioning.cpp -----
+
+  bool bt_is_on() { return bt_ready && bt_state != BT_STATE_OFF && bt_state != BT_STATE_NA; }
+
+  // Same as the USB Bluetooth enable/disable command, including the saved setting
+  bool bt_set_enabled(bool on) {
+    if (!bt_ready) return false;
+    if (on) { bt_start(); } else { bt_stop(); }
+    bt_conf_save(on);
+    return true;
+  }
+
+  // PIN must be 6 digits, not starting with 0. Empty returns to random PINs.
+  bool bt_set_fixed_pin(const char* pin) {
+    size_t len = strlen(pin);
+    if (len != 0) {
+      if (len != 6 || pin[0] < '1' || pin[0] > '9') return false;
+      for (size_t i = 1; i < 6; i++) { if (pin[i] < '0' || pin[i] > '9') return false; }
+    }
+    strncpy(bt_fixed_pin, pin, sizeof(bt_fixed_pin)-1);
+    bt_fixed_pin[sizeof(bt_fixed_pin)-1] = 0;
+    pairing_pin = 0; // next pairing picks up the new PIN
+    if (bt_ready) {
+      char pin_char[7];
+      sprintf(pin_char, "%lu", bt_get_passkey());
+      Bluefruit.Security.setPIN(pin_char);
+    }
+    return true;
+  }
+
+  // Opens the pairing window (BT_PAIRING_TIMEOUT), switching BT on if needed
+  bool bt_start_pairing() {
+    if (!bt_ready) return false;
+    if (bt_state == BT_STATE_CONNECTED) return false;
+    if (bt_state == BT_STATE_OFF) { bt_start(); bt_conf_save(true); }
+    bt_enable_pairing();
+    return true;
   }
 #endif
