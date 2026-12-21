@@ -9,6 +9,14 @@
 #include "Modem.h"
 #include "LoRaRadio.h"
 
+// LORA_RX_TASK (nRF52): received packets are read out of the radio by a
+// high-priority task woken from the DIO interrupt, so a packet is not lost
+// when another arrives while the main loop is busy (crypto, flash writes).
+// The SX126x keeps only the most recent packet in its buffer.
+#if defined(LORA_RX_TASK)
+  #include "semphr.h"
+#endif
+
 #define LORA_DEFAULT_SS_PIN    10
 #define LORA_DEFAULT_RESET_PIN 9
 #define LORA_DEFAULT_DIO0_PIN  2
@@ -107,6 +115,13 @@ public:
   void dumpRegisters(Stream& out);
   void handleDio0IfPending() override;
 
+#if defined(LORA_RX_TASK)
+  // Starts the receive task. Call once, after onReceive() is set.
+  void startRxTask();
+  void lockRadio();
+  void unlockRadio();
+#endif
+
 private:
   void explicitHeaderMode();
   void implicitHeaderMode();
@@ -157,6 +172,14 @@ private:
   uint8_t _tcxoVoltageOverride;
   bool _dio2_as_rf_switch_override;
   bool _dio2_as_rf_switch_set;
+
+#if defined(LORA_RX_TASK)
+  // Recursive, so a receive (which reads through the locked SPI helpers)
+  // can hold it for the whole packet.
+  SemaphoreHandle_t _radio_mutex = NULL;
+  TaskHandle_t _rx_task = NULL;
+  static void rxTaskMain(void* arg);
+#endif
 };
 
 extern sx126x sx126x_modem;

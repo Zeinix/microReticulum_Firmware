@@ -128,6 +128,15 @@ char sbuf[128];
   bool packet_ready = false;
 #endif
 
+#if defined(LORA_RX_TASK)
+  // Packets are assembled here by the radio receive task, so it never
+  // writes pbuf while the main loop is handing a packet to RNS.
+  uint8_t rxbuf[MTU];
+  #define RX_ASSEMBLY_BUF rxbuf
+#else
+  #define RX_ASSEMBLY_BUF pbuf
+#endif
+
 #if MCU_VARIANT == MCU_ESP32 || MCU_VARIANT == MCU_NRF52 || MCU_VARIANT == MCU_NATIVE
 void update_csma_parameters();
 #endif
@@ -1275,6 +1284,11 @@ inline void getPacketData(uint16_t len) {
     while (len-- && read_len < MTU) {
       pbuf[read_len++] = LoRa->read();
     }  
+  #elif defined(LORA_RX_TASK)
+    // Runs in the receive task, which holds the radio lock
+    while (len-- && read_len < MTU) {
+      RX_ASSEMBLY_BUF[read_len++] = LoRa->read();
+    }
   #else
     BaseType_t int_mask = taskENTER_CRITICAL_FROM_ISR();
     while (len-- && read_len < MTU) {
@@ -1416,7 +1430,7 @@ void ISR_VECT receive_callback(int packet_size) {
       if(!modem_packet) { memory_low = true; return; }
 
       // Get packet RSSI and SNR
-      #if MCU_VARIANT == MCU_ESP32 || MCU_VARIANT == MCU_NATIVE
+      #if MCU_VARIANT == MCU_ESP32 || MCU_VARIANT == MCU_NATIVE || defined(LORA_RX_TASK)
         modem_packet->snr_raw = LoRa->packetSnrRaw();
         modem_packet->rssi = LoRa->packetRssi(modem_packet->snr_raw);
       #endif
@@ -1425,7 +1439,7 @@ void ISR_VECT receive_callback(int packet_size) {
       // allocated memory again if the queue is
       // unable to receive the packet.
       modem_packet->len = read_len;
-      memcpy(modem_packet->data, pbuf, read_len); read_len = 0;
+      memcpy(modem_packet->data, RX_ASSEMBLY_BUF, read_len); read_len = 0;
       if (!modem_packet_queue || xQueueSendFromISR(modem_packet_queue, &modem_packet, NULL) != pdPASS) {
           free(modem_packet);
       }
@@ -1467,6 +1481,9 @@ bool startRadio() {
 
         LoRa->enableCrc();
         LoRa->onReceive(receive_callback);
+        #if defined(LORA_RX_TASK)
+          LoRa->startRxTask();
+        #endif
         lora_receive();
 
         // Flash an info pattern to indicate
@@ -2406,7 +2423,10 @@ uint8_t led_id_filter = 0;
 uint32_t interference_start = 0;
 bool interference_persists = false;
 void update_modem_status() {
-  #if MCU_VARIANT == MCU_ESP32
+  #if defined(LORA_RX_TASK)
+    // The radio lock, not a critical section: the receive task may hold it
+    LoRa->lockRadio();
+  #elif MCU_VARIANT == MCU_ESP32
     portENTER_CRITICAL(&update_lock);
   #elif MCU_VARIANT == MCU_NRF52
     portENTER_CRITICAL();
@@ -2416,7 +2436,9 @@ void update_modem_status() {
   current_rssi = LoRa->currentRssi();
   last_status_update = millis();
 
-  #if MCU_VARIANT == MCU_ESP32
+  #if defined(LORA_RX_TASK)
+    LoRa->unlockRadio();
+  #elif MCU_VARIANT == MCU_ESP32
     portEXIT_CRITICAL(&update_lock);
   #elif MCU_VARIANT == MCU_NRF52
     portEXIT_CRITICAL();
@@ -2749,13 +2771,20 @@ void loop() {
       if(modem_packet_queue && xQueueReceive(modem_packet_queue, &modem_packet, 0) == pdTRUE && modem_packet) {
         memcpy(&pbuf, modem_packet->data, modem_packet->len);
         host_write_len = modem_packet->len;
+        #if defined(LORA_RX_TASK)
+          // Signal values were taken with the packet by the receive task
+          last_rssi    = modem_packet->rssi;
+          last_snr_raw = modem_packet->snr_raw;
+        #endif
         free(modem_packet);
         modem_packet = NULL;
 
-        portENTER_CRITICAL();
-        last_rssi = LoRa->packetRssi();
-        last_snr_raw = LoRa->packetSnrRaw();
-        portEXIT_CRITICAL();
+        #if !defined(LORA_RX_TASK)
+          portENTER_CRITICAL();
+          last_rssi = LoRa->packetRssi();
+          last_snr_raw = LoRa->packetSnrRaw();
+          portEXIT_CRITICAL();
+        #endif
         kiss_indicate_stat_rssi();
         kiss_indicate_stat_snr();
         kiss_write_packet();

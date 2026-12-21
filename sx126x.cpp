@@ -112,6 +112,23 @@ extern SPIClass SPI;
 
 #define MAX_PKT_LENGTH 255
 
+#if defined(LORA_RX_TASK)
+  // Held for each SPI exchange with the radio, so the receive task and the
+  // main loop never interleave inside one. The receive task holds it for a
+  // whole packet (the mutex is recursive).
+  struct RadioGuard {
+    sx126x* m;
+    RadioGuard(sx126x* modem) : m(modem) { m->lockRadio(); }
+    ~RadioGuard() { m->unlockRadio(); }
+  };
+  #define RADIO_GUARD() RadioGuard _radio_guard(this)
+  #ifndef LORA_RX_TASK_STACK_WORDS
+    #define LORA_RX_TASK_STACK_WORDS 768
+  #endif
+#else
+  #define RADIO_GUARD()
+#endif
+
 sx126x::sx126x() :
   _spiSettings(16E6, MSBFIRST, SPI_MODE0),
   _ss(LORA_DEFAULT_SS_PIN), _reset(LORA_DEFAULT_RESET_PIN), _dio0(LORA_DEFAULT_DIO0_PIN), _busy(LORA_DEFAULT_BUSY_PIN), _rxen(LORA_DEFAULT_RXEN_PIN),
@@ -137,6 +154,9 @@ sx126x::sx126x() :
 { setTimeout(0); }
 
 bool sx126x::preInit() {
+  #if defined(LORA_RX_TASK)
+    if (_radio_mutex == NULL) { _radio_mutex = xSemaphoreCreateRecursiveMutex(); }
+  #endif
   pinMode(_ss, OUTPUT);
   digitalWrite(_ss, HIGH);
 
@@ -196,6 +216,7 @@ void sx126x::writeRegister(uint16_t address, uint8_t value) {
 }
 
 uint8_t ISR_VECT sx126x::singleTransfer(uint8_t opcode, uint16_t address, uint8_t value) {
+  RADIO_GUARD();
   waitOnBusy();
 
 #if MCU_VARIANT == MCU_NATIVE
@@ -267,6 +288,7 @@ void sx126x::waitOnBusy() {
 }
 
 void sx126x::executeOpcode(uint8_t opcode, uint8_t *buffer, uint8_t size) {
+  RADIO_GUARD();
   waitOnBusy();
 #if MCU_VARIANT == MCU_NATIVE
   // Native-only batched form — see singleTransfer() for rationale.
@@ -290,6 +312,7 @@ void sx126x::executeOpcode(uint8_t opcode, uint8_t *buffer, uint8_t size) {
 }
 
 void sx126x::executeOpcodeRead(uint8_t opcode, uint8_t *buffer, uint8_t size) {
+  RADIO_GUARD();
   waitOnBusy();
 #if MCU_VARIANT == MCU_NATIVE
   uint8_t buf[2 + 64];
@@ -314,6 +337,7 @@ void sx126x::executeOpcodeRead(uint8_t opcode, uint8_t *buffer, uint8_t size) {
 }
 
 void sx126x::writeBuffer(const uint8_t* buffer, size_t size) {
+  RADIO_GUARD();
   waitOnBusy();
 #if MCU_VARIANT == MCU_NATIVE
   uint8_t buf[2 + 256];
@@ -338,6 +362,7 @@ void sx126x::writeBuffer(const uint8_t* buffer, size_t size) {
 }
 
 void sx126x::readBuffer(uint8_t* buffer, size_t size) {
+  RADIO_GUARD();
   waitOnBusy();
 #if MCU_VARIANT == MCU_NATIVE
   uint8_t buf[3 + 256];
@@ -1011,6 +1036,9 @@ void sx126x::dumpRegisters(Stream& out) {
 }
 
 void sx126x::handleDio0IfPending() {
+  // With LORA_RX_TASK both the receive task and the main loop call this;
+  // the lock makes sure only one of them takes the pending packet.
+  RADIO_GUARD();
   if (_dio0_pending) {
     _dio0_pending = false;
     handleDio0Rise();
@@ -1022,7 +1050,13 @@ void ISR_VECT sx126x::handleDio0Rise() {
   buf[0] = 0x00;
   buf[1] = 0x00;
   executeOpcodeRead(OP_GET_IRQ_STATUS_6X, buf, 2);
-  executeOpcode(OP_CLEAR_IRQ_STATUS_6X, buf, 2);
+  #if defined(LORA_RX_TASK)
+    // Never clear TX done here: endPacket() in the main loop waits for it
+    uint8_t clear[2] = { buf[0], (uint8_t)(buf[1] & ~IRQ_TX_DONE_MASK_6X) };
+    executeOpcode(OP_CLEAR_IRQ_STATUS_6X, clear, 2);
+  #else
+    executeOpcode(OP_CLEAR_IRQ_STATUS_6X, buf, 2);
+  #endif
 
   if ((buf[1] & IRQ_PAYLOAD_CRC_ERROR_MASK_6X) == 0) {
     _packetIndex = 0;
@@ -1036,6 +1070,13 @@ void ISR_VECT sx126x::handleDio0Rise() {
 void ISR_VECT sx126x::onDio0Rise() {
   #if MCU_VARIANT == MCU_ESP32 || MCU_VARIANT == MCU_NRF52 || MCU_VARIANT == MCU_NATIVE
     sx126x_modem._dio0_pending = true;
+    #if defined(LORA_RX_TASK)
+      if (sx126x_modem._rx_task != NULL) {
+        BaseType_t woken = pdFALSE;
+        vTaskNotifyGiveFromISR(sx126x_modem._rx_task, &woken);
+        portYIELD_FROM_ISR(woken);
+      }
+    #endif
   #else
     sx126x_modem.handleDio0Rise();
   #endif
@@ -1046,6 +1087,30 @@ void sx126x::disableCrc() { _crcMode = 0; setPacketParams(_preambleLength, _impl
 void sx126x::explicitHeaderMode() { _implicitHeaderMode = 0; setPacketParams(_preambleLength, _implicitHeaderMode, _payloadLength, _crcMode); }
 void sx126x::implicitHeaderMode() { _implicitHeaderMode = 1; setPacketParams(_preambleLength, _implicitHeaderMode, _payloadLength, _crcMode); }
 byte sx126x::random() { return readRegister(REG_RANDOM_GEN_6X); }
+
+#if defined(LORA_RX_TASK)
+void sx126x::lockRadio() {
+  if (_radio_mutex != NULL) { xSemaphoreTakeRecursive(_radio_mutex, portMAX_DELAY); }
+}
+
+void sx126x::unlockRadio() {
+  if (_radio_mutex != NULL) { xSemaphoreGiveRecursive(_radio_mutex); }
+}
+
+void sx126x::rxTaskMain(void* arg) {
+  sx126x* modem = (sx126x*)arg;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    modem->handleDio0IfPending();
+  }
+}
+
+void sx126x::startRxTask() {
+  if (_rx_task != NULL || _radio_mutex == NULL) { return; }
+  // Above the Arduino loop (TASK_PRIO_LOW), below Bluetooth (TASK_PRIO_HIGH)
+  xTaskCreate(rxTaskMain, "lora_rx", LORA_RX_TASK_STACK_WORDS, this, TASK_PRIO_NORMAL, &_rx_task);
+}
+#endif
 
 sx126x sx126x_modem;
 
