@@ -98,6 +98,11 @@ bool kiss_framed_logs = true;
 bool nomadnet_enabled = true;
 RNS::Destination nomadnet_destination = {RNS::Type::NONE};
 char nomadnet_name[64];
+// How often the NomadNet site is announced again after startup (0 = startup only)
+#ifndef NOMADNET_ANNOUNCE_MINUTES
+  #define NOMADNET_ANNOUNCE_MINUTES 0
+#endif
+uint32_t nomadnet_last_announce = 0;
 #ifdef HAS_GPS
 std::set<RNS::Bytes> location_allowed;
 #endif
@@ -933,6 +938,10 @@ void setup() {
   RNS::set_log_callback(&on_log);
   RNS::Transport::set_receive_packet_callback(on_receive_packet);
   RNS::Transport::set_transmit_packet_callback(on_transmit_packet);
+#ifdef MGMT_ANNOUNCE_MINUTES
+  // How often the remote management destination is announced (library default 2 hours)
+  RNS::Transport::mgmt_announce_interval(MGMT_ANNOUNCE_MINUTES * 60.0f);
+#endif
 
   try {
     // CBA Init filesystem
@@ -1168,6 +1177,7 @@ printf("[init] op_mode: %U\n", op_mode);
         {
           NOTICEF("Announcing NomadNet site \"%s\" at destination <%s>", nomadnet_name, nomadnet_destination.hash().toHex().c_str());
           nomadnet_destination.announce(nomadnet_name);
+          nomadnet_last_announce = millis();
         }
       }
 #endif // URTN_STATS_PAGES
@@ -2698,6 +2708,14 @@ void loop() {
     catch (std::exception& e) {
       ERRORF("RNS loop failed: %s", e.what());
     }
+#if defined(URTN_STATS_PAGES) && NOMADNET_ANNOUNCE_MINUTES > 0
+    // Announce the NomadNet site again so stale or long paths get replaced
+    if (nomadnet_destination && millis() - nomadnet_last_announce >= NOMADNET_ANNOUNCE_MINUTES * 60000UL) {
+      nomadnet_last_announce = millis();
+      NOTICEF("Announcing NomadNet site \"%s\" again (every %d min)", nomadnet_name, NOMADNET_ANNOUNCE_MINUTES);
+      nomadnet_destination.announce(nomadnet_name);
+    }
+#endif
 #ifdef HAS_GPS
     GPS::loop();
 #endif
