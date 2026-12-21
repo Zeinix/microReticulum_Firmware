@@ -1,0 +1,93 @@
+diff --git a/src/microReticulum/Link.cpp b/src/microReticulum/Link.cpp
+index 3396ce3..b93183b 100644
+--- a/src/microReticulum/Link.cpp
++++ b/src/microReticulum/Link.cpp
+@@ -939,6 +939,7 @@ void Link::link_closed() {
+ 	for (auto& resource : outgoing) {
+ 		resource.cancel();
+ 	}
++	_object->_queued_resources.clear();
+ 	if (_object->_channel) {
+ 		_object->_channel._shutdown();
+ 	}
+@@ -982,6 +983,15 @@ void Link::tick_resources() {
+ 	                               _object->_outgoing_resources.end());
+ 	for (auto& r : incoming) r.__watchdog_job();
+ 	for (auto& r : outgoing) r.__watchdog_job();
++
++	// Advertise the next queued resource once the previous one has finished
++	while (_object->_status != Type::Link::CLOSED && !_object->_queued_resources.empty() && ready_for_new_resource()) {
++		Resource next = _object->_queued_resources.front();
++		_object->_queued_resources.pop_front();
++		if (next.status() == Type::Resource::QUEUED) {
++			next.advertise();
++		}
++	}
+ }
+ 
+ // CBA TODO Implement watchdog
+@@ -1776,6 +1786,14 @@ void Link::register_outgoing_resource(const Resource& resource) {
+ 	_object->_outgoing_resources.insert(resource);
+ }
+ 
++// Hold a resource that could not be advertised yet because another transfer
++// is in progress on this link. tick_resources() advertises it once the link
++// is free, like Python's advertise thread waiting on ready_for_new_resource().
++void Link::queue_outgoing_resource(const Resource& resource) {
++	assert(_object);
++	_object->_queued_resources.push_back(resource);
++}
++
+ void Link::register_incoming_resource(const Resource& resource) {
+ 	assert(_object);
+ 	_object->_incoming_resources.insert(resource);
+diff --git a/src/microReticulum/Link.h b/src/microReticulum/Link.h
+index ad8b96b..769309c 100644
+--- a/src/microReticulum/Link.h
++++ b/src/microReticulum/Link.h
+@@ -250,6 +250,7 @@ namespace RNS {
+ 		void resource_concluded(const Resource& resource);
+ 		void set_resource_strategy(Type::Link::resource_strategy strategy);
+ 		void register_outgoing_resource(const Resource& resource);
++		void queue_outgoing_resource(const Resource& resource);
+ 		void register_incoming_resource(const Resource& resource);
+ 		bool has_incoming_resource(const Resource& resource);
+ 		void cancel_outgoing_resource(const Resource& resource);
+diff --git a/src/microReticulum/LinkData.h b/src/microReticulum/LinkData.h
+index 4b2d8db..6dd9643 100644
+--- a/src/microReticulum/LinkData.h
++++ b/src/microReticulum/LinkData.h
+@@ -28,6 +28,7 @@
+ 
+ #include <limits>
+ #include <set>
++#include <list>
+ 
+ namespace RNS {
+ 
+@@ -126,6 +127,8 @@ namespace RNS {
+ 
+ 		std::set<Resource> _incoming_resources;
+ 		std::set<Resource> _outgoing_resources;
++		// Outgoing resources waiting for the current transfer to finish
++		std::list<Resource> _queued_resources;
+ 		std::set<RNS::RequestReceipt> _pending_requests;
+ 
+ 	friend class Link;
+diff --git a/src/microReticulum/Resource.cpp b/src/microReticulum/Resource.cpp
+index 8f06818..39d235a 100644
+--- a/src/microReticulum/Resource.cpp
++++ b/src/microReticulum/Resource.cpp
+@@ -445,9 +445,11 @@ void Resource::advertise_job() {
+ 
+ 	// Python loops until the link is ready (Resource.py:522-524). On the
+ 	// cooperative C++ runtime we cannot busy-wait; if the link is not ready
+-	// we mark the resource QUEUED and let the next watchdog tick retry.
++	// we mark the resource QUEUED and hand it to the link, which advertises
++	// it from Link::tick_resources() once the current transfer is done.
+ 	if (!_object->_link.ready_for_new_resource()) {
+ 		_object->_status = Type::Resource::QUEUED;
++		_object->_link.queue_outgoing_resource(*this);
+ 		return;
+ 	}
+ 
